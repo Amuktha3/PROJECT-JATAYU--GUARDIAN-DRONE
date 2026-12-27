@@ -170,6 +170,192 @@ http://<RASPBERRY_PI_IP>:8080/
 The dashboard provides the camera stream and runtime status. The script
 also creates run-specific CSV logs when command logging is enabled.
 
+
+## Mission Planner and ArduPilot configuration
+
+For this implementation, the companion computer performs vision-based
+tracking and sends velocity setpoints using
+`SET_POSITION_TARGET_LOCAL_NED`. This is different from ArduPilot's
+built-in GPS Follow-Me feature. Mission Planner is therefore used mainly
+to configure and verify the flight-controller MAVLink connection,
+GUIDED-mode behavior, telemetry, logging, and independent failsafes.
+It does not tune the vision tracker’s camera geometry or software
+control gains.
+
+**Important:** ArduPilot parameter availability and behavior can vary
+between vehicle types and firmware releases. Check every parameter in
+Mission Planner against the documentation for the exact firmware running
+on the aircraft. Do not blindly copy values from this README. Record the
+actual values used on the test airframe.
+
+### 1. Companion serial port and MAVLink
+
+In Mission Planner, open **Config → Full Parameter List** and identify
+the `SERIALx` port physically connected to the companion-computer
+telemetry link. The `x` must match the actual flight-controller UART;
+it is not a universal port number.
+
+Review the following parameters where supported:
+
+| Parameter | Configuration guidance |
+|---|---|
+| `SERIALx_PROTOCOL` | Set to `2` for MAVLink 2 on the UART used for the companion link. |
+| `SERIALx_BAUD` | Select the baud rate used by the physical serial link. `115` commonly represents 115200 baud; `921` commonly represents 921600 baud. Both ends must match. |
+| `BRD_SERx_RTSCTS` | If the board and UART use hardware flow control, configure it to match the actual wiring and companion configuration. Do not enable it unless the required RTS/CTS lines are connected and supported. |
+
+The script's default `UART_CONN` is
+`udpin:0.0.0.0:14553`, which is a **UDP endpoint**, not a direct
+serial-device path. If MAVProxy or another MAVLink router bridges the
+flight controller's serial connection to this UDP port, the
+`SERIALx_BAUD` setting applies to the physical flight-controller-to-router
+serial link. The router's UDP output must separately target the Raspberry
+Pi's listening endpoint. A baud-rate setting does not configure UDP.
+
+The script also defines `UART_BAUD` for its configured connection
+workflow. Confirm how that value is used in the exact script version and
+keep it consistent with the physical serial link if the script opens that
+link directly. Do not assume it controls the `udpin` UDP socket.
+
+### 2. GUIDED mode and companion setpoints
+
+Review these parameters in the context of the installed Copter firmware:
+
+| Parameter | Configuration guidance |
+|---|---|
+| `GUID_TIMEOUT` | Controls the timeout behavior when GUIDED movement commands stop arriving. Check the firmware's documented units and behavior. The timeout should be considered alongside the script's stale-command and target-loss handling, not chosen solely to create a “gentler” response. |
+| `GUID_OPTIONS` | Review the supported bitmask options for the installed firmware. Preserve a usable RC pilot override during initial testing; do not set bits based on an example without checking their exact meanings. |
+| `WPNAV_SPEED` | Navigation speed limit, commonly expressed in cm/s on ArduCopter. |
+| `WPNAV_SPEED_UP` | Upward navigation speed limit, commonly expressed in cm/s. |
+| `WPNAV_SPEED_DN` | Downward navigation speed limit, commonly expressed in cm/s. |
+
+The script applies its own velocity limits before transmitting setpoints.
+The ArduPilot navigation limits are additional flight-controller-side
+constraints, not replacements for the script's limits. Verify the
+applicable limits and units for the firmware version in use.
+
+The script's command transmission gate expects a heartbeat and, under
+normal operation, an armed flight controller in a mode listed by
+`GUIDED_MODES` (currently `{"GUIDED"}`). Its configured
+`ALLOW_TX_WHEN_DISARMED_BENCH` default is `False`. These software checks
+do not replace the flight controller's own safety systems.
+
+### 3. Telemetry rates and DataFlash logging
+
+The companion application and its analysis tools need suitable telemetry
+and log data. Review the telemetry stream-rate parameters for the
+MAVLink channel actually used. Depending on the firmware and channel,
+these may include `SRx_EXTRA1`, `SRx_EXTRA2`, and `SRx_EXTRA3`.
+Alternatively, message intervals may be requested using
+`MAV_CMD_SET_MESSAGE_INTERVAL` where supported and implemented.
+
+Check that the messages needed by the companion workflow are available
+at a useful rate, including:
+
+- `ATTITUDE`
+- `GLOBAL_POSITION_INT`
+- `POSITION_TARGET_LOCAL_NED`, if required for setpoint monitoring
+
+For post-flight DataFlash analysis, configure logging so the required
+records are actually present. The script's optional `.bin` analyzer
+looks for GPS, position/EKF, and rangefinder-related information where
+available (including GPS, POS, and RFND records). Review `LOG_BITMASK`
+and `LOG_DISARMED` as appropriate for the firmware and test plan.
+A rangefinder record will only be available if a compatible rangefinder
+is installed, configured, and producing data. Confirm the contents of a
+sample DataFlash log before relying on the analysis.
+
+The companion's CSV logs and the flight controller's DataFlash logs are
+separate sources. Keep timestamps and test-run identifiers so they can
+be correlated during analysis.
+
+### 4. RC takeover, failsafes, and geofence
+
+Before any propeller-on test, configure and independently test the
+aircraft's safety behavior in Mission Planner. At minimum, review:
+
+- **Flight Modes:** assign suitable pilot-selectable modes, such as
+  `GUIDED`, `LOITER` or `ALT_HOLD`, and an appropriate recovery mode
+  such as `RTL` or `LAND`, according to the aircraft, environment, and
+  test plan.
+- **RC failsafe:** review `FS_THR_ENABLE` and the related radio-failsafe
+  settings. Verify the actual action on loss of RC input and ensure the
+  pilot retains a reliable manual takeover path.
+- **GCS/companion link failsafe:** review `FS_GCS_ENABLE` and
+  `FS_OPTIONS` where supported. Determine how the aircraft behaves if
+  MAVLink messages stop arriving. Do not assume a GCS failsafe will
+  distinguish a companion-computer link from every other MAVLink link.
+- **Geofence:** review `FENCE_ENABLE`, `FENCE_TYPE`, `FENCE_ALT_MAX`,
+  and `FENCE_RADIUS` where supported. Configure conservative boundaries
+  appropriate to the test site and verify the configured breach action.
+
+Failsafe actions that are appropriate outdoors may be dangerous indoors
+or near people. Choose and test the behavior for the actual operating
+environment. Do not rely on parameter names alone: verify the resulting
+behavior in simulation and controlled tests, with propellers removed
+where practical. Keep an independent pilot-controlled disarm/kill
+method available.
+
+### 5. Native ArduPilot GPS Follow-Me is a separate feature
+
+The current vision-following script does **not** use ArduPilot's native
+GPS Follow-Me feature. It detects a person with the onboard camera and
+sends GUIDED velocity setpoints from the companion computer.
+
+If native GPS Follow-Me is evaluated as a separate mode or experiment,
+the following parameters may be relevant on firmware that supports
+them:
+
+| Parameter | Purpose |
+|---|---|
+| `FOLL_ENABLE` | Enables the native Follow-Me feature. |
+| `FOLL_TYPE` | Selects the Follow-Me target input type; verify the supported values for the firmware. |
+| `FOLL_OFS_X`, `FOLL_OFS_Y`, `FOLL_OFS_Z` | Configure the target-relative offset, subject to the firmware's coordinate and sign conventions. |
+| `FOLL_ALT_TYPE` | Selects the altitude-reference behavior; verify the available options for the firmware. |
+
+Do not enable or configure native Follow-Me just to run this repository's
+vision-based GUIDED controller. It is a separate control path and should
+be tested independently.
+
+### 6. Yaw, navigation source, and frame alignment
+
+The script is configured with `USE_BODY_OFFSET_FRAME = False`. In this
+configuration, its body-relative horizontal velocity components are
+rotated into the local NED frame using the flight controller's yaw
+estimate before transmission. Reliable yaw estimation is therefore
+important. Calibrate and verify the compass, EKF, and yaw behavior using
+the procedure appropriate to the aircraft and navigation setup before
+testing movement commands.
+
+The correct setup also depends on the aircraft's navigation source.
+GPS/EKF navigation, optical flow, and visual-inertial odometry (VIO)
+have different setup and operating requirements. Confirm that the
+flight controller has a healthy position estimate suitable for the
+selected GUIDED behavior before enabling setpoint transmission.
+
+### 7. Airframe-specific configuration record
+
+Complete this record for each aircraft and firmware build. These details
+were not inferred from the Python script and must be confirmed on the
+actual airframe.
+
+| Item | Value to record |
+|---|---|
+| Vehicle type | `[e.g., ArduCopter]` |
+| ArduPilot firmware version | `[e.g., Copter 4.5.x / 4.6.x]` |
+| Flight-controller hardware | `[board and revision]` |
+| Companion link | `[UART number or network/UDP bridge]` |
+| Physical serial baud rate, if used | `[115200 / 921600 / other]` |
+| MAVLink connection used by script | `udpin:0.0.0.0:14553` (current default) |
+| Navigation source | `[GPS/EKF, optical flow, VIO, or other]` |
+| GUIDED position estimate verified | `[yes/no; test notes]` |
+| RC takeover and failsafes tested | `[yes/no; test notes]` |
+| Geofence tested | `[yes/no; test notes]` |
+
+Do not treat the example values in this section as a verified parameter
+file for your aircraft. Save the actual Mission Planner parameter file
+alongside the test records, but remove sensitive network details before
+publishing it.
+
 ## Logging and analysis
 
 The implementation supports CSV recording of transmitted setpoints and
